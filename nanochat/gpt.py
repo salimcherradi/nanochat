@@ -10,8 +10,12 @@ Notable features:
 - no bias in linear layers
 - Group-Query Attention (GQA) support for more efficient inference
 - Flash Attention 3 integration
+- optional output gate on attention (Gated Attention, as in Qwen3-Next / Qwen3.5): --attn-gate
+- optional hybrid attention: 'D' layers in window_pattern use Gated DeltaNet (linear attention
+  with a fixed-size memory), e.g. "DDDL" = 3 Gated DeltaNet layers then 1 full attention layer (Qwen3.5 style)
 """
 
+import math
 from functools import partial
 from dataclasses import dataclass
 
@@ -34,9 +38,19 @@ class GPTConfig:
     n_kv_head: int = 6 # number of key/value heads (GQA)
     n_embd: int = 768
     # Sliding window attention pattern string, tiled across layers. Final layer always L.
-    # Characters: L=long (full context), S=short (quarter context)
-    # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
+    # Characters: L=long (full context), S=short (quarter context), D=Gated DeltaNet (linear attention, no window)
+    # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long, "DDDL"=Qwen3.5-style hybrid
     window_pattern: str = "SSSL"
+    # Output gate on softmax attention layers: y = attn(x) * sigmoid(W_gate x) (Gated Attention, Qwen3-Next)
+    attn_gate: bool = False
+
+
+def get_layer_type(config, layer_idx):
+    """Returns 'S', 'L' or 'D' for a layer: the pattern is tiled across layers and the final layer is always 'L'."""
+    if layer_idx == config.n_layer - 1:
+        return "L"
+    pattern = config.window_pattern.upper()
+    return pattern[layer_idx % len(pattern)]
 
 
 def norm(x):
@@ -80,6 +94,8 @@ class CausalSelfAttention(nn.Module):
         self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
+        # Gated Attention (optional): one sigmoid gate per output channel, computed from the layer input
+        self.out_gate = Linear(self.n_embd, self.n_head * self.head_dim, bias=False) if config.attn_gate else None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         B, T, C = x.size()
@@ -122,10 +138,135 @@ class CausalSelfAttention(nn.Module):
             if self.layer_idx == kv_cache.n_layers - 1:
                 kv_cache.advance(T)
 
+        # Gated Attention: each head output is scaled channel by channel by a gate in (0, 1)
+        if self.out_gate is not None:
+            y = y * torch.sigmoid(self.out_gate(x)).view(B, T, self.n_head, self.head_dim)
+
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
+
+
+# -----------------------------------------------------------------------------
+# Gated DeltaNet: linear attention with a fixed-size memory (used for 'D' layers)
+
+@torch.compiler.disable # a Python loop over time: not worth compiling (and Inductor chokes on it)
+def gated_delta_rule_torch(q, k, v, g, beta):
+    """Reference implementation in plain PyTorch, one token at a time (slow: CPU/Mac tests only).
+    q, k: (B, T, H, D), already L2-normalized. v: (B, T, H, Dv).
+    g: (B, T, H) log of the forget gate (<= 0). beta: (B, T, H) write strength in (0, 1).
+    Returns o: (B, T, H, Dv)."""
+    B, T, H, D = q.shape
+    q, k, v, g, beta = (t.float() for t in (q, k, v, g, beta))
+    q = q * D ** -0.5
+    S = q.new_zeros(B, H, D, v.size(-1)) # the memory: one (D x Dv) matrix per head, its size never grows
+    out = []
+    for t in range(T):
+        S = S * g[:, t].exp()[..., None, None]                 # 1) forget a little
+        k_t, v_t = k[:, t], v[:, t]
+        v_old = torch.einsum('bhk,bhkv->bhv', k_t, S)           # what the memory currently returns for k_t
+        delta = beta[:, t, :, None] * (v_t - v_old)             # 2) delta rule: only write the correction
+        S = S + k_t[..., :, None] * delta[..., None, :]
+        out.append(torch.einsum('bhk,bhkv->bhv', q[:, t], S))   # 3) read the memory with the query
+    return torch.stack(out, dim=1)
+
+
+@torch.compiler.disable # the fla Triton kernel runs outside of torch.compile
+def gated_delta_rule_fla(q, k, v, g, beta):
+    """Fast GPU version: chunked kernel from flash-linear-attention (pip install fla-core). Same math as above."""
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    except ImportError as e:
+        raise ImportError("Gated DeltaNet layers on GPU need flash-linear-attention: pip install fla-core") from e
+    # same dtypes as flash-linear-attention's own GatedDeltaNet layer: g in fp32, beta like q (bf16)
+    o, _ = chunk_gated_delta_rule(q, k, v, g=g.float(), beta=beta.to(q.dtype))
+    return o
+
+
+def gated_delta_rule(q, k, v, g, beta):
+    if q.is_cuda:
+        return gated_delta_rule_fla(q, k, v, g, beta)
+    return gated_delta_rule_torch(q, k, v, g, beta).to(v.dtype)
+
+
+class GatedDeltaNet(nn.Module):
+    """Gated DeltaNet layer (Yang et al. 2024), as in Qwen3-Next / Qwen3.5. Drop-in replacement for CausalSelfAttention.
+    Each head keeps a memory matrix S of fixed size (head_dim x head_dim) instead of a KV cache that grows:
+        S_t = a_t * S_{t-1} + beta_t * (v_t - S_{t-1}^T k_t) k_t^T     forget a little, then write only the correction
+        o_t = S_t^T q_t                                                read the memory with the query
+    No RoPE: the order of the tokens is already encoded by the recurrence (and by the short convolution)."""
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.head_dim = self.n_embd // self.n_head
+        assert config.n_kv_head == config.n_head, "Gated DeltaNet layers do not support GQA (n_kv_head must equal n_head)"
+        dim = self.n_head * self.head_dim
+        self.c_q = Linear(self.n_embd, dim, bias=False)
+        self.c_k = Linear(self.n_embd, dim, bias=False)
+        self.c_v = Linear(self.n_embd, dim, bias=False)
+        self.c_a = Linear(self.n_embd, self.n_head, bias=False) # forget gate a_t (one per head)
+        self.c_b = Linear(self.n_embd, self.n_head, bias=False) # write strength beta_t (one per head)
+        self.c_g = Linear(self.n_embd, dim, bias=False)         # output gate
+        self.c_proj = Linear(dim, self.n_embd, bias=False)
+        # Short causal convolution on q, k, v: each channel mixes the last conv_size tokens (as in Mamba / Qwen3-Next)
+        self.conv_size = 4
+        self.conv_weight = nn.Parameter(torch.empty(3 * dim, 1, self.conv_size))
+        # Parameters of the forget gate, Mamba-2 style: a_t = exp(-exp(A_log) * softplus(c_a(x) + dt_bias))
+        self.A_log = nn.Parameter(torch.empty(self.n_head))
+        self.dt_bias = nn.Parameter(torch.empty(self.n_head))
+        # Value embeddings, exactly as in CausalSelfAttention
+        self.ve_gate_channels = 12
+        self.ve_gate = Linear(self.ve_gate_channels, self.n_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
+
+    @torch.no_grad()
+    def init_extra(self, s):
+        """Initialization of the parameters that CausalSelfAttention does not have (called by GPT.init_weights)."""
+        torch.nn.init.uniform_(self.c_a.weight, -s, s)
+        torch.nn.init.uniform_(self.c_b.weight, -s, s)
+        torch.nn.init.uniform_(self.c_g.weight, -s, s)
+        bound = self.conv_size ** -0.5 # same as PyTorch's default Conv1d init
+        torch.nn.init.uniform_(self.conv_weight, -bound, bound)
+        # same init as flash-linear-attention: A in (0, 16), dt log-uniform in (0.001, 0.1)
+        self.A_log.copy_(torch.empty_like(self.A_log).uniform_(1e-4, 16).log())
+        dt = torch.exp(torch.rand_like(self.dt_bias) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp(min=1e-4)
+        self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt))) # inverse of softplus
+
+    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+        if kv_cache is not None:
+            raise NotImplementedError("Gated DeltaNet layers ('D' in window_pattern) do not support the KV cache yet "
+                                      "(Engine / chat). Use val bpb, CORE, or GPT.generate() without cache.")
+        B, T, C = x.size()
+        H, D = self.n_head, self.head_dim
+
+        # Project, then short causal convolution (left padding = no peeking at the future), then SiLU
+        qkv = torch.cat([self.c_q(x), self.c_k(x), self.c_v(x)], dim=-1) # (B, T, 3*H*D)
+        qkv = F.pad(qkv.transpose(1, 2), (self.conv_size - 1, 0))       # (B, 3*H*D, T + 3)
+        qkv = F.conv1d(qkv, self.conv_weight.to(qkv.dtype), groups=qkv.size(1))
+        qkv = F.silu(qkv.transpose(1, 2))                                # (B, T, 3*H*D)
+        q, k, v = qkv.view(B, T, 3, H, D).unbind(2)                      # each (B, T, H, D)
+
+        # Value residual (ResFormer), same as CausalSelfAttention
+        if ve is not None:
+            ve = ve.view(B, T, H, D)
+            gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))
+            v = v + gate.unsqueeze(-1) * ve
+
+        # The delta rule needs unit-norm keys (and queries)
+        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
+
+        # Gates, computed from the current token: beta in (0, 1), g = log(a_t) <= 0
+        beta = torch.sigmoid(self.c_b(x).float())
+        g = -self.A_log.float().exp() * F.softplus(self.c_a(x).float() + self.dt_bias.float())
+
+        y = gated_delta_rule(q.contiguous(), k.contiguous(), v.contiguous(), g, beta) # (B, T, H, D)
+
+        # Output gate (Qwen3-Next): RMSNorm per head, multiplied by SiLU(c_g(x))
+        y = norm(y) * F.silu(self.c_g(x)).view(B, T, H, D)
+        y = y.to(x.dtype).contiguous().view(B, T, -1)
+        return self.c_proj(y)
 
 
 class MLP(nn.Module):
@@ -144,7 +285,11 @@ class MLP(nn.Module):
 class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
-        self.attn = CausalSelfAttention(config, layer_idx)
+        # 'D' layers use Gated DeltaNet (linear attention), 'S' and 'L' layers use softmax attention
+        if get_layer_type(config, layer_idx) == "D":
+            self.attn = GatedDeltaNet(config, layer_idx)
+        else:
+            self.attn = CausalSelfAttention(config, layer_idx)
         self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
@@ -254,6 +399,13 @@ class GPT(nn.Module):
             if block.attn.ve_gate is not None:
                 torch.nn.init.uniform_(block.attn.ve_gate.weight, 0.0, 0.02)
 
+        # Hybrid attention extras: Gated DeltaNet parameters, and the Gated Attention output gate (sigmoid(0) = 0.5 at init)
+        for block in self.transformer.h:
+            if isinstance(block.attn, GatedDeltaNet):
+                block.attn.init_extra(s)
+            elif block.attn.out_gate is not None:
+                torch.nn.init.zeros_(block.attn.out_gate.weight)
+
         # Rotary embeddings
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
@@ -296,13 +448,14 @@ class GPT(nn.Module):
         Characters: L=long (full context), S=short (quarter context)
         """
         pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
+        assert all(c in "SLD" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S, L and D."
         # Map characters to window sizes
         long_window = config.sequence_len
         short_window = -(-long_window // 4 // 128) * 128  # ceil to FA3 tile size (2048 -> 768)
         char_to_window = {
             "L": (long_window, 0),
             "S": (short_window, 0),
+            "D": (long_window, 0), # unused: Gated DeltaNet has no window, its memory covers the whole past
         }
         # Tile pattern across layers
         window_sizes = []
@@ -331,7 +484,11 @@ class GPT(nn.Module):
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
         # Sum attention FLOPs per layer, accounting for sliding window
         attn_flops = 0
-        for window_size in self.window_sizes:
+        for layer_idx, window_size in enumerate(self.window_sizes):
+            if get_layer_type(self.config, layer_idx) == "D":
+                # Gated DeltaNet (rough estimate): read, correct and write a (q x q) memory per head, fwd + bwd
+                attn_flops += 18 * h * q * q
+                continue
             window = window_size[0]  # (left, right) tuple, we use left
             effective_seq = t if window < 0 else min(window, t)
             attn_flops += 12 * h * q * effective_seq
@@ -416,18 +573,21 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5, gdn_lr=0.004):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        # Muon only handles 2D matrices: the other block parameters (Gated DeltaNet conv weights, A_log, dt_bias) go to AdamW
+        block_params = list(self.transformer.h.parameters())
+        matrix_params = [p for p in block_params if p.ndim == 2]
+        gdn_params = [p for p in block_params if p.ndim != 2] # empty for a pure Transformer
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
         smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
+        assert len(list(self.parameters())) == len(matrix_params) + len(gdn_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -443,6 +603,8 @@ class GPT(nn.Module):
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
+        if gdn_params:
+            param_groups.append(dict(kind='adamw', params=gdn_params, lr=gdn_lr * dmodel_lr_scale, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
